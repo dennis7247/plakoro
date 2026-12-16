@@ -866,27 +866,32 @@
     box-shadow: 3px 3px 0 rgba(15, 23, 42, 0.45);
   }
 
-  /* Sprites positioned precisely over the pixel-art grass pads drawn on #nds-bg-canvas */
-  .battler-sprite-box {
+  /* Sprites anchored bottom-center on the grass pads; sized strictly by Pokémon native pixels (no fixed box) */
+  .opp-sprite-anchor {
     position: absolute;
     z-index: 8;
+    left: 74.2%;
+    bottom: 45.5%;
+    transform: translateX(-50%);
+    pointer-events: none;
+  }
+  .self-sprite-anchor {
+    position: absolute;
+    z-index: 8;
+    left: 24.2%;
+    bottom: 1.5%;
+    transform: translateX(-50%);
+    pointer-events: none;
+  }
+  .battler-sprite-box {
+    position: relative;
+    width: auto;
+    height: auto;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: flex-end;
     transition: transform 0.22s steps(6, end);
-  }
-  .opp-sprite-box {
-    top: 18%;
-    right: 11%;
-    width: 148px;
-    height: 148px;
-  }
-  .self-sprite-box {
-    bottom: 2px;
-    left: 7%;
-    width: 188px;
-    height: 188px;
   }
 
   /* Stepped Retro Pixel Combat Animations */
@@ -1716,11 +1721,15 @@
           <div style="color:#cbd5e1;font-size:0.68rem;" id="turn-step-label">請選擇招式</div>
         </div>
 
-        <!-- Opponent Front Pixel Sprite -->
-        <div class="battler-sprite-box opp-sprite-box" id="fp-opp-sprite"></div>
+        <!-- Opponent Front Pixel Sprite (Anchored bottom-center on opponent grass pad) -->
+        <div class="opp-sprite-anchor">
+          <div class="battler-sprite-box opp-sprite-box" id="fp-opp-sprite"></div>
+        </div>
 
-        <!-- Self Back Pixel Sprite -->
-        <div class="battler-sprite-box self-sprite-box" id="fp-self-sprite"></div>
+        <!-- Self Back Pixel Sprite (Anchored bottom-center on foreground grass pad) -->
+        <div class="self-sprite-anchor">
+          <div class="battler-sprite-box self-sprite-box" id="fp-self-sprite"></div>
+        </div>
 
         <!-- Self HUD (Bottom-Right, Gen 4 Metallic Plate with Numeric HP) -->
         <div class="fp-hud self-hud" id="fp-self-hud"></div>
@@ -1812,7 +1821,85 @@ function toggleSpriteMode() {
   if (battle) renderArena();
 }
 
-function renderPokemonAvatar(pokeId, size = 48, pose = "stand", isBackView = false) {
+const spriteOpaqueBoundsCache = new Map();
+
+function getSpriteOpaqueMetrics(img) {
+  const nw = img.naturalWidth;
+  const nh = img.naturalHeight;
+  const step = Number(img.dataset.step || 0);
+  const isCustom = img.dataset.customSprite === "1";
+
+  // Gen V animated GIFs (step 0 or 2) are already tightly cropped to each Pokémon's true pixel dimensions
+  if (!isCustom && (step === 0 || step === 2)) {
+    return { trueW: nw, trueH: nh, bottomEmptyPx: 0 };
+  }
+
+  const key = img.currentSrc || img.src;
+  if (spriteOpaqueBoundsCache.has(key)) {
+    return spriteOpaqueBoundsCache.get(key);
+  }
+
+  try {
+    const cvs = document.createElement("canvas");
+    cvs.width = nw;
+    cvs.height = nh;
+    const ctx = cvs.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(img, 0, 0);
+    const data = ctx.getImageData(0, 0, nw, nh).data;
+    let minX = nw, minY = nh, maxX = -1, maxY = -1;
+    for (let y = 0; y < nh; y++) {
+      const row = y * nw * 4;
+      for (let x = 0; x < nw; x++) {
+        if (data[row + x * 4 + 3] > 16) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX >= minX && maxY >= minY) {
+      const res = {
+        trueW: maxX - minX + 1,
+        trueH: maxY - minY + 1,
+        bottomEmptyPx: nh - 1 - maxY
+      };
+      spriteOpaqueBoundsCache.set(key, res);
+      return res;
+    }
+  } catch (e) {}
+
+  // Fallback if pixel read unavailable
+  const fallback = (step === 1 && nw === 96 && nh === 96)
+    ? { trueW: 54, trueH: 54, bottomEmptyPx: 18 }
+    : { trueW: nw, trueH: nh, bottomEmptyPx: 0 };
+  spriteOpaqueBoundsCache.set(key, fallback);
+  return fallback;
+}
+
+function normalizeBattleSpriteImg(img) {
+  if (!img || img.dataset.battleStage !== "1") return;
+  const nw = img.naturalWidth;
+  const nh = img.naturalHeight;
+  if (!nw || !nh) return;
+
+  const isSelf = img.dataset.isSelf === "1";
+  const stageEl = document.getElementById("battle-stage-viewport");
+  const stageH = (stageEl && stageEl.clientHeight > 0) ? stageEl.clientHeight : 410;
+
+  // Pure native-pixel multiplier: small Pokémon stay small, tall/giant Pokémon render full size!
+  const basePixelZoom = Math.max(1.5, Math.min(2.35, stageH / 205));
+  const scale = isSelf ? (basePixelZoom * 1.35) : basePixelZoom;
+
+  const metrics = getSpriteOpaqueMetrics(img);
+  img.style.width = `${Math.round(nw * scale)}px`;
+  img.style.height = `${Math.round(nh * scale)}px`;
+  img.style.marginBottom = metrics.bottomEmptyPx > 0
+    ? `-${Math.round(metrics.bottomEmptyPx * scale)}px`
+    : "0px";
+}
+
+function renderPokemonAvatar(pokeId, size = 48, pose = "stand", isBackView = false, isBattleStage = false) {
   let rot = 0;
   let scaleY = 1;
   if (pose === "invert") rot = 180;
@@ -1821,11 +1908,15 @@ function renderPokemonAvatar(pokeId, size = 48, pose = "stand", isBackView = fal
   else if (pose === "prone") { rot = 90; scaleY = 0.72; }
   else if (pose === "supine") { rot = -90; scaleY = 0.72; }
 
+  const stageAttrs = isBattleStage
+    ? `data-battle-stage="1" data-is-self="${isBackView ? "1" : "0"}" onload="normalizeBattleSpriteImg(this)"`
+    : "";
+
   const pObj = POKEMON_DB[pokeId] || POKEMON_DB.pikachu;
   if (CUSTOM_POKEMON_SPRITES[pokeId]) {
     const src = isBackView ? CUSTOM_POKEMON_SPRITES[pokeId].back : CUSTOM_POKEMON_SPRITES[pokeId].front;
     const tf = isBackView ? "" : `transform:rotate(${rot}deg) scaleY(${scaleY});`;
-    return `<img src="${src}" class="pixel-img" alt="${pObj.name}"
+    return `<img src="${src}" ${stageAttrs} data-custom-sprite="1" class="pixel-img" alt="${pObj.name}"
       style="width:${size}px;height:${size}px;${tf}display:block;" />`;
   }
   const dex = pObj.dex || 25;
@@ -1838,19 +1929,21 @@ function renderPokemonAvatar(pokeId, size = 48, pose = "stand", isBackView = fal
 
   if (!useOnlinePixelSprites) {
     const flip = isBackView ? "scaleX(-1)" : "";
-    return `<img src="${offlineUrl}" class="pixel-img" alt="${pObj.name}"
+    return `<img src="${offlineUrl}" ${stageAttrs} class="pixel-img" alt="${pObj.name}"
       style="width:${size}px;height:${size}px;transform:${flip} rotate(${rot}deg) scaleY(${scaleY});display:block;" />`;
   }
 
   if (isBackView) {
     // Try Gen V animated back -> static back -> front animated flipped -> offline
     return `<img src="${backAnimUrl}"
+      crossorigin="anonymous"
+      ${stageAttrs}
       data-step="0"
       onerror="
         const s = Number(this.dataset.step || 0);
         if (s === 0) { this.dataset.step = '1'; this.src = '${backStaticUrl}'; }
         else if (s === 1) { this.dataset.step = '2'; this.style.transform = 'scaleX(-1)'; this.src = '${frontAnimUrl}'; }
-        else { this.onerror = null; this.src = '${offlineUrl}'; }
+        else { this.onerror = null; this.dataset.step = '3'; this.src = '${offlineUrl}'; }
       "
       class="pixel-img"
       alt="${pObj.name} 背面"
@@ -1858,11 +1951,13 @@ function renderPokemonAvatar(pokeId, size = 48, pose = "stand", isBackView = fal
   }
 
   return `<img src="${frontAnimUrl}"
+    crossorigin="anonymous"
+    ${stageAttrs}
     data-step="0"
     onerror="
       const s = Number(this.dataset.step || 0);
       if (s === 0) { this.dataset.step = '1'; this.src = '${frontStaticUrl}'; }
-      else { this.onerror = null; this.src = '${offlineUrl}'; }
+      else { this.onerror = null; this.dataset.step = '3'; this.src = '${offlineUrl}'; }
     "
     class="pixel-img"
     alt="${pObj.name}"
@@ -7610,8 +7705,22 @@ function renderArena(isHopping = false, onlyCharHop = false, rerollEnergyIndices
   selfHud.className = `fp-hud self-hud p${viewerNum}-border ${battle.activePlayer === viewerNum && battle.step !== "gameover" ? "active-turn" : ""}`;
   selfHud.innerHTML = buildFpHudInnerHtml(selfF, true);
 
-  document.getElementById("fp-opp-sprite").innerHTML = renderPokemonAvatar(oppF.poke.id, 136, "stand", false);
-  document.getElementById("fp-self-sprite").innerHTML = renderPokemonAvatar(selfF.poke.id, 176, "stand", true);
+  const oppSpriteEl = document.getElementById("fp-opp-sprite");
+  const selfSpriteEl = document.getElementById("fp-self-sprite");
+  const oppSig = `${oppF.poke.id}|${useOnlinePixelSprites}`;
+  const selfSig = `${selfF.poke.id}|${useOnlinePixelSprites}`;
+  if (oppSpriteEl.dataset.spriteSig !== oppSig) {
+    oppSpriteEl.dataset.spriteSig = oppSig;
+    oppSpriteEl.innerHTML = renderPokemonAvatar(oppF.poke.id, 128, "stand", false, true);
+  }
+  if (selfSpriteEl.dataset.spriteSig !== selfSig) {
+    selfSpriteEl.dataset.spriteSig = selfSig;
+    selfSpriteEl.innerHTML = renderPokemonAvatar(selfF.poke.id, 196, "stand", true, true);
+  }
+  const oppImg = oppSpriteEl.querySelector("img");
+  const selfImg = selfSpriteEl.querySelector("img");
+  if (oppImg && oppImg.complete) normalizeBattleSpriteImg(oppImg);
+  if (selfImg && selfImg.complete) normalizeBattleSpriteImg(selfImg);
 
   // Dice Tray Hint & 3D Cubes (Switches to Defender's dice during Opponent Effect Roll & its confirm view)
   const oppRollActive = (battle.step === "opp_roll_wait" || battle.step === "opp_roll_rolling") && !!battle.oppRollCtx;
@@ -8079,7 +8188,15 @@ function closeMoveDetailModal() {
 }
 
 window.addEventListener("resize", () => {
-  if (battle) requestAnimationFrame(applyMoveNameMarquee);
+  if (battle) {
+    requestAnimationFrame(() => {
+      applyMoveNameMarquee();
+      const oppImg = document.querySelector("#fp-opp-sprite img");
+      const selfImg = document.querySelector("#fp-self-sprite img");
+      if (oppImg && oppImg.complete) normalizeBattleSpriteImg(oppImg);
+      if (selfImg && selfImg.complete) normalizeBattleSpriteImg(selfImg);
+    });
+  }
 });
 window.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") closeMoveDetailModal();
