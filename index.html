@@ -53,8 +53,9 @@
     font-size: 0.76rem;
   }
   .pixel-img {
-    image-rendering: pixelated;
+    image-rendering: -moz-crisp-edges;
     image-rendering: crisp-edges;
+    image-rendering: pixelated;
     object-fit: contain;
   }
 
@@ -1877,6 +1878,10 @@ function getSpriteOpaqueMetrics(img) {
   return fallback;
 }
 
+const POKEMON_BATTLE_SCALE_BOOST = {
+  goji_omega: 1.50
+};
+
 function normalizeBattleSpriteImg(img) {
   if (!img || img.dataset.battleStage !== "1") return;
   const nw = img.naturalWidth;
@@ -1884,12 +1889,26 @@ function normalizeBattleSpriteImg(img) {
   if (!nw || !nh) return;
 
   const isSelf = img.dataset.isSelf === "1";
+  const pokeId = img.dataset.pokeId || "";
   const stageEl = document.getElementById("battle-stage-viewport");
   const stageH = (stageEl && stageEl.clientHeight > 0) ? stageEl.clientHeight : 410;
 
   // Pure native-pixel multiplier: small Pokémon stay small, tall/giant Pokémon render full size!
   const basePixelZoom = Math.max(1.5, Math.min(2.35, stageH / 205));
-  const scale = isSelf ? (basePixelZoom * 1.35) : basePixelZoom;
+  let scale = isSelf ? (basePixelZoom * 1.35) : basePixelZoom;
+
+  const boost = POKEMON_BATTLE_SCALE_BOOST[pokeId] || 1.0;
+  if (boost !== 1.0) {
+    const maxFitH = stageH * (isSelf ? 0.58 : 0.46);
+    const clamped = Math.min(scale * boost, maxFitH / nh);
+    // Prefer exact integer pixel multiples (e.g. 3x / 4x / 5x) so every pixel block stays 100% crisp and uniform
+    const nearestInt = Math.max(2, Math.round(clamped));
+    if (nh * nearestInt <= maxFitH * 1.03 && Math.abs(nearestInt - clamped) / clamped <= 0.16) {
+      scale = nearestInt;
+    } else {
+      scale = clamped;
+    }
+  }
 
   const metrics = getSpriteOpaqueMetrics(img);
   img.style.width = `${Math.round(nw * scale)}px`;
@@ -1909,7 +1928,7 @@ function renderPokemonAvatar(pokeId, size = 48, pose = "stand", isBackView = fal
   else if (pose === "supine") { rot = -90; scaleY = 0.72; }
 
   const stageAttrs = isBattleStage
-    ? `data-battle-stage="1" data-is-self="${isBackView ? "1" : "0"}" onload="normalizeBattleSpriteImg(this)"`
+    ? `data-battle-stage="1" data-is-self="${isBackView ? "1" : "0"}" data-poke-id="${pokeId}" onload="normalizeBattleSpriteImg(this)"`
     : "";
 
   const pObj = POKEMON_DB[pokeId] || POKEMON_DB.pikachu;
