@@ -1073,6 +1073,15 @@
     align-items: center;
     gap: 4px;
   }
+  .b-move-card,
+  .move-pick-item {
+    -webkit-touch-callout: none;
+    touch-action: manipulation;
+  }
+  .b-move-card.pressing {
+    transform: scale(0.97) !important;
+    box-shadow: inset 0 0 0 3px #facc15 !important;
+  }
   .bmc-name {
     font-weight: 700;
     font-size: 0.88rem;
@@ -1081,9 +1090,29 @@
     display: flex;
     align-items: center;
     gap: 4px;
-    white-space: nowrap;
+    flex: 1 1 auto;
+    min-width: 0;
     overflow: hidden;
-    text-overflow: ellipsis;
+  }
+  .bmc-name-track {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    display: block;
+  }
+  .bmc-name-text {
+    display: inline-block;
+    white-space: nowrap;
+    will-change: transform;
+  }
+  .bmc-name-track.is-marquee .bmc-name-text {
+    animation: bmcNameMarquee var(--marquee-dur, 6s) ease-in-out infinite;
+  }
+  @keyframes bmcNameMarquee {
+    0%, 20% { transform: translateX(0); }
+    52%, 72% { transform: translateX(var(--marquee-dist, -36px)); }
+    100% { transform: translateX(0); }
   }
   .bmc-dmg {
     font-family: "Press Start 2P", "DotGothic16", monospace;
@@ -1484,6 +1513,100 @@
     border-color: #facc15;
     background: rgba(250, 204, 21, 0.18);
   }
+  .move-detail-backdrop {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(2, 6, 23, 0.82);
+    z-index: 65;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    backdrop-filter: blur(3px);
+  }
+  .move-detail-backdrop.open { display: flex; }
+  .move-detail-card {
+    background: #131c31;
+    border: 3px solid #facc15;
+    border-radius: 16px;
+    padding: 18px 18px 16px;
+    max-width: 460px;
+    width: 100%;
+    color: #f8fafc;
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.85);
+    text-align: left;
+  }
+  .md-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.28);
+  }
+  .md-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 1.15rem;
+    font-weight: 900;
+    color: #fde047;
+    flex-wrap: wrap;
+  }
+  .md-dmg-badge {
+    font-size: 0.96rem;
+    font-weight: 900;
+    color: #fca5a5;
+    background: rgba(185, 28, 28, 0.25);
+    border: 1.5px solid #ef4444;
+    border-radius: 8px;
+    padding: 3px 9px;
+    white-space: nowrap;
+  }
+  .md-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 10px 0;
+    flex-wrap: wrap;
+    font-size: 0.84rem;
+    color: #cbd5e1;
+  }
+  .md-mandatory {
+    background: rgba(245, 158, 11, 0.16);
+    border: 1.5px solid #f59e0b;
+    border-radius: 10px;
+    padding: 8px 10px;
+    margin-bottom: 10px;
+    font-size: 0.88rem;
+    line-height: 1.5;
+    color: #fef3c7;
+  }
+  .md-effects-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  .md-effect-row {
+    background: #0f172a;
+    border: 1.5px solid #334155;
+    border-radius: 10px;
+    padding: 9px 11px;
+    font-size: 0.9rem;
+    line-height: 1.5;
+  }
+  .md-pose-bar {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    margin-bottom: 5px;
+    font-size: 0.8rem;
+    font-weight: 800;
+    color: #fde047;
+  }
 </style>
 </head>
 <body>
@@ -1641,6 +1764,11 @@
 <!-- ==================== 4. MODAL ==================== -->
 <div class="modal-backdrop" id="modal-backdrop">
   <div class="modal-card" id="modal-card"></div>
+</div>
+
+<!-- Dedicated Move Detail Modal (Long-press on Mobile / Desktop) -->
+<div class="move-detail-backdrop" id="move-detail-backdrop" onclick="if(event.target===this) closeMoveDetailModal()">
+  <div class="move-detail-card" id="move-detail-card"></div>
 </div>
 
 <script>
@@ -5229,6 +5357,7 @@ function launchBattleWithFirstPlayer(firstPlayerNum) {
       evoMoves: JSON.parse(JSON.stringify(st.evoMoves || buildDefaultEvoMoves(st.pokeId))),
       dice: cloneDiceConfig(st.customDice),
       lastUsedMoveId: null,
+      lastUsedWasEvolution: false,
       lastSucceededMoveId: null,
       lastEnergyFailed: false,
       tookDamageLastOppTurn: false,
@@ -5579,9 +5708,16 @@ function renderPoseLegend() {
   `).join("");
 }
 
+function isMoveOnConsecutiveCooldown(fighter, mv) {
+  if (!fighter || !mv) return false;
+  if (mv.id === fighter.lastUsedMoveId) return true;
+  if (fighter.lastUsedWasEvolution && mv.evolveTo) return true;
+  return false;
+}
+
 function getAvailableMoves(playerNum) {
   const f = battle.fighters[playerNum];
-  return f.deck.filter(mv => mv.id !== f.lastUsedMoveId && mv.id !== f.sealedMoveId);
+  return f.deck.filter(mv => !isMoveOnConsecutiveCooldown(f, mv) && mv.id !== f.sealedMoveId);
 }
 
 function selectBattleMove(playerNum, moveId, fromRemote = false) {
@@ -5590,9 +5726,11 @@ function selectBattleMove(playerNum, moveId, fromRemote = false) {
   if (battle.step !== "select" && battle.step !== "ready_roll") return;
 
   const f = battle.fighters[playerNum];
+  const targetMv = f.deck.find(m => m.id === moveId);
+  if (!targetMv) return;
   const avail = getAvailableMoves(playerNum);
   const isLocked = avail.length > 0
-    ? (moveId === f.lastUsedMoveId || moveId === f.sealedMoveId)
+    ? (isMoveOnConsecutiveCooldown(f, targetMv) || moveId === f.sealedMoveId)
     : (moveId === f.sealedMoveId);
   if (isLocked) return;
 
@@ -5979,6 +6117,7 @@ function finalizeSingleTurnAttack(attacker, defender, move) {
 
   const success = checkEnergySatisfied(move.req, rolledFaces);
   attacker.lastUsedMoveId = move.id;
+  attacker.lastUsedWasEvolution = Boolean(move.evolveTo);
   attacker.lastChosenMove = move;
 
   const oppFailPoses = attacker.oppFailIfPosesNextTurn;
@@ -6912,8 +7051,10 @@ function openChooseOppMoveModal(attacker, defender, grantExtraTurn) {
     clearAiTimer();
     aiState.timerId = setTimeout(() => {
       if (!battle || battle.step !== "modal_wait") return;
-      // Pick the move hardest for 1P to cast (highest energy cost, or lowest damage)
-      const sorted = [...defender.deck].sort((a, b) => (b.req.length * 20 - (b.baseDamage || 0)) - (a.req.length * 20 - (a.baseDamage || 0)));
+      // Pick the move hardest for 1P to cast (excluding locked consecutive evolution moves)
+      const eligible = defender.deck.filter(m => !(defender.lastUsedWasEvolution && m.evolveTo));
+      const pool = eligible.length > 0 ? eligible : defender.deck;
+      const sorted = [...pool].sort((a, b) => (b.req.length * 20 - (b.baseDamage || 0)) - (a.req.length * 20 - (a.baseDamage || 0)));
       const forcedMv = sorted[0] || defender.deck[0];
       defender.forcedMoveIdNextTurn = forcedMv.id;
       addLog("p2", `🌀 <b>${attacker.label}</b> 使用「煽惑」指定對手下回合必須使用「${forcedMv.name}」！`);
@@ -6939,11 +7080,15 @@ function openChooseOppMoveModal(attacker, defender, grantExtraTurn) {
     addLog(attacker.playerNum === 1 ? "p1" : "p2", `🌀 <b>${attacker.label}</b> 使用「煽惑」指定對手下回合必須使用「${forcedMv.name}」！`);
     finishTurnOrCheckWin(attacker, defender, grantExtraTurn);
   };
-  const choicesHtml = defender.deck.map(mv => `
-    <button class="seal-choice-btn" onclick="window._confirmForceOppMove('${mv.id}')">
-      ${renderEnergyIcon(mv.type, 16)} ${mv.name}（威力 ${mv.baseDamage || "—"}）
-    </button>
-  `).join("");
+  const choicesHtml = defender.deck.map(mv => {
+    const blockedEvo = Boolean(defender.lastUsedWasEvolution && mv.evolveTo);
+    return `
+      <button class="seal-choice-btn" ${blockedEvo ? "disabled style='opacity:0.45;cursor:not-allowed;'" : ""}
+        onclick="window._confirmForceOppMove('${mv.id}')">
+        ${mv.evolveTo ? renderEvoIcon(16) : renderEnergyIcon(mv.type, 16)} ${mv.name}（威力 ${mv.baseDamage || "—"}）${blockedEvo ? "<br><span style='font-size:0.72rem;color:#fca5a5;'>上回合已用進化不可連放</span>" : ""}
+      </button>
+    `;
+  }).join("");
   card.innerHTML = `
     <h2>🌀 煽惑：指定對手下回合招式</h2>
     <p style="color:#cbd5e1;font-size:0.9rem;">請為 <b>${attacker.label}</b> 指定 <b>${defender.label}</b> 下回合強制使用的招式：</p>
@@ -7378,22 +7523,30 @@ function renderArena(isHopping = false, onlyCharHop = false, rerollEnergyIndices
   const cardsHtml = selfF.deck.map(mv => {
     const isChosen = (battle.activePlayer === viewerNum) && battle.selectedMoveId === mv.id;
     const isSealed = mv.id === selfF.sealedMoveId;
-    const isCooldown = avail.length > 0 && mv.id === selfF.lastUsedMoveId;
+    const isEvoCooldown = avail.length > 0 && Boolean(selfF.lastUsedWasEvolution && mv.evolveTo);
+    const isCooldown = avail.length > 0 && isMoveOnConsecutiveCooldown(selfF, mv);
     const disabled = !isViewerTurn || isSealed || isCooldown;
     const borderCol = mv.evolveTo ? MOVE_BORDER_COLORS.evo : (MOVE_BORDER_COLORS[mv.type] || MOVE_BORDER_COLORS.colorless);
 
     let lockText = "";
     if (isSealed) lockText = "🔒 招式封印中<br>(下回合解除)";
+    else if (isEvoCooldown) lockText = "⏳ 上回合已用進化<br>(不可連放)";
     else if (isCooldown) lockText = "⏳ 上回合已使用<br>(不可連用)";
 
     return `
       <div class="b-move-card ${isChosen ? "chosen" : ""} ${disabled ? "disabled" : ""}"
            style="border-color:${borderCol};"
-           title="${mv.name}：${[mv.mandatoryText, ...mv.effects.map(e => e.poses.map(p => POSE_LABELS[p]).join('/') + '：' + e.text)].filter(Boolean).join('｜')}"
-           onclick="selectBattleMove(${viewerNum}, '${mv.id}')">
+           title="${mv.name}：${[mv.mandatoryText, ...mv.effects.map(e => e.poses.map(p => POSE_LABELS[p]).join('/') + '：' + e.text)].filter(Boolean).join('｜')}（長按可看完整詳情）"
+           onpointerdown="startBattleMovePress(event, ${viewerNum}, '${mv.id}', this)"
+           onpointermove="moveBattleMovePress(event)"
+           onpointerup="endBattleMovePress()"
+           onpointercancel="endBattleMovePress()"
+           onpointerleave="endBattleMovePress()"
+           oncontextmenu="event.preventDefault(); openBattleMoveDetailModal(${viewerNum}, '${mv.id}'); return false;"
+           onclick="handleBattleMoveCardClick(${viewerNum}, '${mv.id}')">
         <div>
           <div class="bmc-top">
-            <div class="bmc-name">${isChosen ? '<span style="color:#d97706;">▶</span>' : ""}${mv.evolveTo ? renderEvoIcon(16) : renderEnergyIcon(mv.type, 16)}<span>${mv.name}</span></div>
+            <div class="bmc-name">${isChosen ? '<span style="color:#d97706;flex-shrink:0;">▶</span>' : ""}${mv.evolveTo ? renderEvoIcon(16) : renderEnergyIcon(mv.type, 16)}<span class="bmc-name-track"><span class="bmc-name-text">${mv.name}</span></span></div>
             <div class="bmc-dmg" style="border-color:${borderCol};">${mv.baseDamage > 0 ? mv.baseDamage : "--"}</div>
           </div>
           <div class="bmc-reqs">${mv.req.map(r => renderEnergyIcon(r, 14)).join("")}</div>
@@ -7406,14 +7559,169 @@ function renderArena(isHopping = false, onlyCharHop = false, rerollEnergyIndices
 
   deckPanel.innerHTML = `
     <div class="deck-panel-title">
-      <span>🃏 我方【${selfF.poke.name}】出戰招式卡</span>
+      <span>🃏 【${selfF.poke.name}】招式 <span style="font-size:0.68rem;color:#cbd5e1;font-weight:400;">(長按看詳情)</span></span>
       <span style="color:${isViewerTurn ? "#4ade80" : "#94a3b8"};">
         ${isViewerTurn ? "👈 請點選要發動的招式卡" : "⏳ 等待對手行動中..."}
       </span>
     </div>
     <div class="battle-moves-grid">${cardsHtml}</div>
   `;
+
+  requestAnimationFrame(applyMoveNameMarquee);
 }
+
+const moveLongPress = {
+  timer: null,
+  triggered: false,
+  startX: 0,
+  startY: 0,
+  activeEl: null
+};
+
+function cancelMoveLongPress() {
+  if (moveLongPress.timer) {
+    clearTimeout(moveLongPress.timer);
+    moveLongPress.timer = null;
+  }
+  if (moveLongPress.activeEl) {
+    moveLongPress.activeEl.classList.remove("pressing");
+    moveLongPress.activeEl = null;
+  }
+}
+
+function startBattleMovePress(ev, playerNum, moveId, el) {
+  if (ev && ev.pointerType === "mouse" && ev.button !== 0) return;
+  cancelMoveLongPress();
+  moveLongPress.triggered = false;
+  moveLongPress.startX = ev ? (ev.clientX || 0) : 0;
+  moveLongPress.startY = ev ? (ev.clientY || 0) : 0;
+  moveLongPress.activeEl = el || null;
+  if (el) el.classList.add("pressing");
+  moveLongPress.timer = setTimeout(() => {
+    moveLongPress.timer = null;
+    moveLongPress.triggered = true;
+    if (moveLongPress.activeEl) {
+      moveLongPress.activeEl.classList.remove("pressing");
+      moveLongPress.activeEl = null;
+    }
+    if (navigator.vibrate) { try { navigator.vibrate(25); } catch (e) {} }
+    openBattleMoveDetailModal(playerNum, moveId);
+  }, 400);
+}
+
+function moveBattleMovePress(ev) {
+  if (!moveLongPress.timer) return;
+  const dx = Math.abs((ev.clientX || 0) - moveLongPress.startX);
+  const dy = Math.abs((ev.clientY || 0) - moveLongPress.startY);
+  if (dx > 12 || dy > 12) {
+    cancelMoveLongPress();
+  }
+}
+
+function endBattleMovePress() {
+  cancelMoveLongPress();
+}
+
+function handleBattleMoveCardClick(playerNum, moveId) {
+  if (moveLongPress.triggered) {
+    moveLongPress.triggered = false;
+    return;
+  }
+  selectBattleMove(playerNum, moveId);
+}
+
+function applyMoveNameMarquee() {
+  document.querySelectorAll(".bmc-name-track").forEach(track => {
+    const txt = track.querySelector(".bmc-name-text");
+    if (!txt) return;
+    track.classList.remove("is-marquee");
+    track.style.removeProperty("--marquee-dist");
+    track.style.removeProperty("--marquee-dur");
+    const overflow = txt.scrollWidth - track.clientWidth;
+    if (overflow > 2) {
+      const dist = overflow + 8;
+      const dur = Math.max(4.8, (dist / 22) + 3.0);
+      track.style.setProperty("--marquee-dist", `-${dist}px`);
+      track.style.setProperty("--marquee-dur", `${dur.toFixed(2)}s`);
+      track.classList.add("is-marquee");
+    }
+  });
+}
+
+function openBattleMoveDetailModal(playerNum, moveId) {
+  if (!battle) return;
+  const fighter = battle.fighters[playerNum];
+  if (!fighter) return;
+  const mv = fighter.deck.find(m => m.id === moveId);
+  if (!mv) return;
+
+  playSfx("click");
+  const isSealed = mv.id === fighter.sealedMoveId;
+  const isEvoCooldown = Boolean(fighter.lastUsedWasEvolution && mv.evolveTo);
+  const isCooldown = isMoveOnConsecutiveCooldown(fighter, mv);
+
+  let statusPill = "";
+  if (isSealed) {
+    statusPill = `<span style="background:#b91c1c;color:#fee2e2;padding:2px 8px;border-radius:6px;font-size:0.78rem;font-weight:800;">🔒 招式封印中（下回合解除）</span>`;
+  } else if (isEvoCooldown) {
+    statusPill = `<span style="background:#b45309;color:#fef3c7;padding:2px 8px;border-radius:6px;font-size:0.78rem;font-weight:800;">⏳ 上回合已施放進化，本回合不可連用</span>`;
+  } else if (isCooldown) {
+    statusPill = `<span style="background:#b45309;color:#fef3c7;padding:2px 8px;border-radius:6px;font-size:0.78rem;font-weight:800;">⏳ 上回合已使用，本回合不可連用</span>`;
+  }
+
+  const reqIcons = mv.req.map(r => renderEnergyIcon(r, 20)).join("");
+  const reqNames = mv.req.map(r => ATTR_INFO[r]?.name || r).join("＋");
+  const typeInfo = ATTR_INFO[mv.type] || ATTR_INFO.colorless;
+
+  const mandatoryHtml = mv.mandatoryText
+    ? `<div class="md-mandatory"><b>【必發效果】</b>${mv.mandatoryText.replace(/\[進化\]/g, renderEvoIcon(18))}</div>`
+    : "";
+
+  const effectsHtml = (mv.effects && mv.effects.length > 0)
+    ? mv.effects.map(ef => {
+        const poseIcons = ef.poses.map(ps => renderPoseIcon(ps, 24, true)).join("");
+        const poseNames = ef.poses.map(ps => POSE_LABELS[ps]).join("／");
+        return `
+          <div class="md-effect-row">
+            <div class="md-pose-bar">${poseIcons} <span>[${poseNames}]</span></div>
+            <div style="color:#f1f5f9;">${ef.text}</div>
+          </div>
+        `;
+      }).join("")
+    : `<div class="md-effect-row" style="color:#94a3b8;">此招式沒有額外的角色骰追加效果。</div>`;
+
+  const card = document.getElementById("move-detail-card");
+  card.innerHTML = `
+    <div class="md-header">
+      <div class="md-title">
+        ${mv.evolveTo ? renderEvoIcon(24) : renderEnergyIcon(mv.type, 24)}
+        <span>${mv.name}</span>
+      </div>
+      <div class="md-dmg-badge">${mv.baseDamage > 0 ? `基礎傷害 ${mv.baseDamage}` : "特殊招式"}</div>
+    </div>
+    <div class="md-meta-row">
+      <div>招式屬性：${renderEnergyIcon(mv.type, 16)} <b>${typeInfo.name}</b></div>
+      <div style="display:flex;align-items:center;gap:4px;">需求能量：${reqIcons} <span style="font-size:0.76rem;color:#94a3b8;">(${reqNames})</span></div>
+    </div>
+    ${statusPill ? `<div style="margin-bottom:10px;">${statusPill}</div>` : ""}
+    ${mandatoryHtml}
+    <div class="md-effects-list">${effectsHtml}</div>
+    <button class="btn-start" style="width:100%;padding:10px;font-size:0.96rem;" onclick="closeMoveDetailModal()">關閉詳情</button>
+  `;
+  document.getElementById("move-detail-backdrop").classList.add("open");
+}
+
+function closeMoveDetailModal() {
+  const el = document.getElementById("move-detail-backdrop");
+  if (el) el.classList.remove("open");
+}
+
+window.addEventListener("resize", () => {
+  if (battle) requestAnimationFrame(applyMoveNameMarquee);
+});
+window.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") closeMoveDetailModal();
+});
 
 
 // ============================================================================
