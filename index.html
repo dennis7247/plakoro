@@ -5344,6 +5344,8 @@ function handleConfirmNextTurnClick(fromRemote = false) {
 
   const grantExtraTurn = !!battle.pendingExtraTurn;
   battle.pendingExtraTurn = false;
+  battle.oppRollCtx = null;
+  battle.oppRollLastVisual = null;
   battle.lastRolledDiceCount = null;
   battle.lastRolledShowEvo = false;
   battle.isFirstTurnOfGame = false;
@@ -5417,6 +5419,8 @@ function launchBattleWithFirstPlayer(firstPlayerNum) {
     chainMoveObj: null,
     pendingMoveObj: null,
     pendingExtraTurn: false,
+    oppRollCtx: null,
+    oppRollLastVisual: null,
     lastRolledDiceCount: null,
     lastRolledShowEvo: false,
     fighters: {
@@ -5552,8 +5556,14 @@ function aiChooseBestMove(cpuFighter, humanFighter, diceCount) {
       if (ef.bonusIfOppType && humanFighter.poke.type === ef.bonusIfOppType) {
         expectedVal += (ef.bonusDamage || 0) * poseProb;
       }
+      if (ef.oppRollChar3CountPoses) {
+        expectedVal += (ef.bonusPerHit || 40) * 3 * poseProb * (ef.oppRollChar3CountPoses.length / 6.0);
+      }
       if (ef.oppRollCharPoses) {
         expectedVal += (ef.bonusDamage || 0) * poseProb * (ef.oppRollCharPoses.length / 6.0);
+      }
+      if (ef.oppRollMaxAttrX10) {
+        expectedVal += 32 * poseProb;
       }
       if (ef.bonusPerSuccess && mv.multiCharRolls) {
         expectedVal += ef.bonusPerSuccess * mv.multiCharRolls * poseProb;
@@ -5622,6 +5632,22 @@ function scheduleAiTurnIfNeeded() {
   if (!battle || netState.mode !== "ai") return;
   if (battle.step === "gameover") return;
 
+  // If an opponent-effect roll is pending and CPU (2P) is the defender, CPU rolls publicly on 3D arena!
+  if (battle.step === "opp_roll_wait" && battle.oppRollCtx && battle.oppRollCtx.resolveCtx.defenderNum === 2) {
+    clearAiTimer();
+    aiState.timerId = setTimeout(() => {
+      if (!battle || netState.mode !== "ai" || battle.step !== "opp_roll_wait" || !battle.oppRollCtx) return;
+      if (battle.oppRollCtx.resolveCtx.defenderNum !== 2) return;
+      const opp = battle.oppRollCtx;
+      if (opp.kind === "char") {
+        handleOppEffectRollClick({ charIdx: Math.floor(Math.random() * 6) });
+      } else {
+        handleOppEffectRollClick({ faceIndices: [0, 1, 2].map(() => Math.floor(Math.random() * 6)) });
+      }
+    }, 820);
+    return;
+  }
+
   // CPU's turn actions
   if (battle.activePlayer === 2) {
     if (battle.step === "select") {
@@ -5676,6 +5702,8 @@ function prepareTurnStart(pNum) {
   battle.chainMoveObj = null;
   battle.pendingMoveObj = null;
   battle.pendingExtraTurn = false;
+  battle.oppRollCtx = null;
+  battle.oppRollLastVisual = null;
   battle.lastRolledDiceCount = null;
   battle.lastRolledShowEvo = false;
 
@@ -5769,8 +5797,12 @@ function selectBattleMove(playerNum, moveId, fromRemote = false) {
   renderArena();
 }
 
+function isInspectBlocked() {
+  return !battle || battle.step === "rolling" || battle.step === "opp_roll_rolling" || battle.step === "opp_roll_wait" || !!battle.oppRollLastVisual;
+}
+
 function inspectEnergyDie(dieIdx) {
-  if (!battle || battle.step === "rolling") return;
+  if (isInspectBlocked()) return;
   playSfx("click");
   battle.energyFaceIndices[dieIdx] = (battle.energyFaceIndices[dieIdx] + 1) % 6;
   if (window.Arena3DEngine) Arena3DEngine.nudgeDie("energy", dieIdx);
@@ -5778,7 +5810,7 @@ function inspectEnergyDie(dieIdx) {
 }
 
 function inspectCharDie() {
-  if (!battle || battle.step === "rolling") return;
+  if (isInspectBlocked()) return;
   playSfx("click");
   battle.charPoseIndex = (battle.charPoseIndex + 1) % 6;
   if (window.Arena3DEngine) Arena3DEngine.nudgeDie("char", 0);
@@ -5786,7 +5818,7 @@ function inspectCharDie() {
 }
 
 function inspectEvoDie() {
-  if (!battle || battle.step === "rolling") return;
+  if (isInspectBlocked()) return;
   playSfx("click");
   battle.evoFaceIndex = (battle.evoFaceIndex + 1) % 6;
   if (window.Arena3DEngine) Arena3DEngine.nudgeDie("evo", 0);
@@ -6228,6 +6260,7 @@ function finalizeSingleTurnAttack(attacker, defender, move) {
   let needChooseOppMove = false;
   let needSwapSelfDie = false;
   let canChainRepeat = false;
+  let pendingOppRoll = null;
 
   if (move.multiCharRolls && !attacker.noCharDieNextTurn) {
     const totalRolls = move.multiCharRolls;
@@ -6432,36 +6465,43 @@ function finalizeSingleTurnAttack(attacker, defender, move) {
           }
         }
         if (ef.oppRollChar3CountPoses) {
-          let oppHits = 0;
-          let oppLabels = [];
-          for (let r = 0; r < 3; r++) {
-            const op = ALL_POSES[Math.floor(Math.random() * 6)];
-            oppLabels.push(POSE_LABELS[op]);
-            if (ef.oppRollChar3CountPoses.includes(op)) oppHits++;
-          }
-          dmg += oppHits * ef.bonusPerHit;
-          notes.push(`對手連擲3次角色骰【${oppLabels.join("、")}】，命中 ${oppHits} 次追加 +${oppHits * ef.bonusPerHit} 傷害`);
+          pendingOppRoll = {
+            kind: "char",
+            totalRolls: 3,
+            completedRolls: 0,
+            targetPoses: [...ef.oppRollChar3CountPoses],
+            bonusPerHit: ef.bonusPerHit,
+            results: [],
+            hits: 0,
+            lastHit: false,
+            lastFaceIndices: [0, 0, 0],
+            lastCharPoseIndex: 0
+          };
         }
         if (ef.oppRollCharPoses) {
-          const op = ALL_POSES[Math.floor(Math.random() * 6)];
-          if (ef.oppRollCharPoses.includes(op)) {
-            dmg += ef.bonusDamage;
-            notes.push(`對手角色骰擲出【${POSE_LABELS[op]}】，追加 +${ef.bonusDamage} 傷害`);
-          } else {
-            notes.push(`對手角色骰擲出【${POSE_LABELS[op]}】，未觸發追加傷害`);
-          }
+          pendingOppRoll = {
+            kind: "char",
+            totalRolls: 1,
+            completedRolls: 0,
+            targetPoses: [...ef.oppRollCharPoses],
+            bonusPerHit: ef.bonusDamage,
+            results: [],
+            hits: 0,
+            lastHit: false,
+            lastFaceIndices: [0, 0, 0],
+            lastCharPoseIndex: 0
+          };
         }
         if (ef.oppRollMaxAttrX10) {
-          const oppFaces = [];
-          for (let i = 0; i < 3; i++) {
-            const dObj = defender.dice[i % defender.dice.length];
-            oppFaces.push(dObj[Math.floor(Math.random() * dObj.length)]);
-          }
-          const counts = {};
-          oppFaces.flat().forEach(t => { counts[t] = (counts[t] || 0) + 1; });
-          const maxCount = Math.max(0, ...Object.values(counts));
-          dmg += maxCount * 10;
-          notes.push(`對手擲出最多同屬 ${maxCount} 顆，追加 +${maxCount * 10} 傷害`);
+          pendingOppRoll = {
+            kind: "energy",
+            totalRolls: 1,
+            completedRolls: 0,
+            diceCount: 3,
+            results: [],
+            lastFaceIndices: [0, 0, 0],
+            lastCharPoseIndex: 0
+          };
         }
         if (ef.sealOppMove) {
           needSealSelection = true;
@@ -6474,6 +6514,196 @@ function finalizeSingleTurnAttack(attacker, defender, move) {
       }
     }
   }
+
+  const resolveCtx = {
+    attackerNum: attacker.playerNum,
+    defenderNum: defender.playerNum,
+    move,
+    charPose,
+    dmg,
+    notes,
+    grantExtraTurn,
+    evolveTargetId,
+    healedTotal,
+    selfDmgToApply,
+    nextTurnReduce,
+    nextTurnNullifyAtMost,
+    nextTurnImmune,
+    nextTurnImmuneIfOppPoses,
+    nextTurnRerollChar,
+    nextTurnRerollOppEnergy,
+    needSealSelection,
+    needChooseOppMove,
+    needSwapSelfDie,
+    canChainRepeat
+  };
+
+  if (pendingOppRoll) {
+    battle.oppRollCtx = { ...pendingOppRoll, resolveCtx };
+    battle.oppRollLastVisual = null;
+    battle.step = "opp_roll_wait";
+    playSfx("pose");
+
+    const poseText = charPose ? `角色骰【${POSE_LABELS[charPose]}】` : `角色骰【被封鎖】`;
+    let bannerMsg = "";
+    let logMsg = "";
+    if (pendingOppRoll.kind === "char") {
+      const targetNames = pendingOppRoll.targetPoses.map(p => POSE_LABELS[p]).join("／");
+      if (pendingOppRoll.totalRolls > 1) {
+        bannerMsg = `👻 「${move.name}」觸發！請由對手 <b>${defender.label}【${defender.poke.name}】</b> 連擲 ${pendingOppRoll.totalRolls} 次角色骰（每次擲出【${targetNames}】追加 +${pendingOppRoll.bonusPerHit} 傷害）`;
+        logMsg = `👻 <b>${attacker.label}【${attacker.poke.name}】</b>的「${move.name}」（${poseText}）觸發效果，交由對手 <b>${defender.label}</b> 連擲 ${pendingOppRoll.totalRolls} 次角色骰！`;
+      } else {
+        bannerMsg = `🎲 「${move.name}」觸發！請由對手 <b>${defender.label}【${defender.poke.name}】</b> 擲 1 次角色骰（擲出【${targetNames}】追加 +${pendingOppRoll.bonusPerHit} 傷害）`;
+        logMsg = `🎲 <b>${attacker.label}【${attacker.poke.name}】</b>的「${move.name}」（${poseText}）觸發效果，交由對手 <b>${defender.label}</b> 擲 1 次角色骰！`;
+      }
+    } else {
+      bannerMsg = `🔮 「${move.name}」觸發！請由對手 <b>${defender.label}【${defender.poke.name}】</b> 擲 3 顆能量骰（依最多同屬能量數 ×10 追加傷害）`;
+      logMsg = `🔮 <b>${attacker.label}【${attacker.poke.name}】</b>的「${move.name}」（${poseText}）觸發效果，交由對手 <b>${defender.label}</b> 擲 3 顆能量骰！`;
+    }
+
+    addLog(pCls, logMsg);
+    document.getElementById("result-banner").innerHTML = bannerMsg;
+    renderArena(false);
+    scheduleAiTurnIfNeeded();
+    return;
+  }
+
+  completeAttackResolution(resolveCtx);
+}
+
+function canLocalClickOppRoll() {
+  if (!battle || battle.step !== "opp_roll_wait" || !battle.oppRollCtx) return false;
+  const defenderNum = battle.oppRollCtx.resolveCtx.defenderNum;
+  if (netState.mode === "local") return true;
+  if (netState.mode === "ai") return defenderNum === 1;
+  return netState.myPlayerNum === defenderNum;
+}
+
+function handleOppEffectRollClick(remotePayload = null) {
+  if (!battle || battle.step !== "opp_roll_wait" || !battle.oppRollCtx) return;
+  if (!remotePayload && !canLocalClickOppRoll()) return;
+
+  const opp = battle.oppRollCtx;
+  const rc = opp.resolveCtx;
+  const defender = battle.fighters[rc.defenderNum];
+
+  battle.step = "opp_roll_rolling";
+  playSfx("roll");
+
+  if (opp.kind === "char") {
+    const charIdx = (remotePayload && typeof remotePayload.charIdx === "number")
+      ? remotePayload.charIdx
+      : Math.floor(Math.random() * 6);
+    opp.lastCharPoseIndex = charIdx;
+    battle.charSpinOffset += 720;
+
+    if (!remotePayload && netState.mode !== "local" && netState.mode !== "ai") {
+      sendNetMsg({ type: "BATTLE_ACTION", action: { kind: "OPP_EFFECT_ROLL", charIdx } });
+    }
+    renderArena(true, true);
+  } else {
+    const faceIndices = (remotePayload && Array.isArray(remotePayload.faceIndices))
+      ? [...remotePayload.faceIndices]
+      : [0, 1, 2].map(() => Math.floor(Math.random() * 6));
+    opp.lastFaceIndices = faceIndices;
+    for (let i = 0; i < 3; i++) {
+      battle.energySpinOffsets[i] = (battle.energySpinOffsets[i] || 0) + 720;
+    }
+
+    if (!remotePayload && netState.mode !== "local" && netState.mode !== "ai") {
+      sendNetMsg({ type: "BATTLE_ACTION", action: { kind: "OPP_EFFECT_ROLL", faceIndices } });
+    }
+    renderArena(true, false);
+  }
+
+  setTimeout(() => {
+    if (!battle || !battle.oppRollCtx) return;
+    const curOpp = battle.oppRollCtx;
+    const curRc = curOpp.resolveCtx;
+    const defF = battle.fighters[curRc.defenderNum];
+
+    if (curOpp.kind === "char") {
+      const rolledPose = ALL_POSES[curOpp.lastCharPoseIndex % 6];
+      curOpp.completedRolls += 1;
+      curOpp.results.push(rolledPose);
+      const isHit = curOpp.targetPoses.includes(rolledPose);
+      curOpp.lastHit = isHit;
+      if (isHit) {
+        curOpp.hits += 1;
+        playSfx("pose");
+      } else {
+        playSfx("click");
+      }
+
+      if (curOpp.completedRolls < curOpp.totalRolls) {
+        battle.step = "opp_roll_wait";
+        const runningBonus = curOpp.hits * curOpp.bonusPerHit;
+        document.getElementById("result-banner").innerHTML =
+          `👻 <b>${defF.label}【${defF.poke.name}】</b>第 ${curOpp.completedRolls}/${curOpp.totalRolls} 次擲出【${POSE_LABELS[rolledPose]}】${isHit ? `💥 命中！累計追加 +${runningBonus} 傷害` : `💨 未命中（累計 +${runningBonus} 傷害）`}，請繼續擲第 ${curOpp.completedRolls + 1}/${curOpp.totalRolls} 次！`;
+        renderArena(false);
+        scheduleAiTurnIfNeeded();
+        return;
+      }
+
+      const totalBonus = curOpp.hits * curOpp.bonusPerHit;
+      curRc.dmg += totalBonus;
+      if (curOpp.totalRolls > 1) {
+        curRc.notes.push(`對手連擲${curOpp.totalRolls}次角色骰【${curOpp.results.map(p => POSE_LABELS[p]).join("、")}】，命中 ${curOpp.hits} 次追加 +${totalBonus} 傷害`);
+      } else if (curOpp.hits > 0) {
+        curRc.notes.push(`對手角色骰擲出【${POSE_LABELS[curOpp.results[0]]}】，追加 +${totalBonus} 傷害`);
+      } else {
+        curRc.notes.push(`對手角色骰擲出【${POSE_LABELS[curOpp.results[0]]}】，未觸發追加傷害`);
+      }
+
+      battle.oppRollLastVisual = {
+        kind: "char",
+        defenderNum: curRc.defenderNum,
+        charPoseIndex: curOpp.lastCharPoseIndex,
+        hit: curOpp.lastHit,
+        results: [...curOpp.results],
+        hits: curOpp.hits,
+        totalBonus
+      };
+      battle.oppRollCtx = null;
+      completeAttackResolution(curRc);
+    } else {
+      const oppFaces = [0, 1, 2].map(i => {
+        const dObj = defF.dice[i % defF.dice.length];
+        return dObj[(curOpp.lastFaceIndices[i] || 0) % dObj.length];
+      });
+      const counts = {};
+      oppFaces.flat().forEach(t => { counts[t] = (counts[t] || 0) + 1; });
+      const maxCount = Math.max(0, ...Object.values(counts));
+      const totalBonus = maxCount * 10;
+      const oppPoolIcons = oppFaces.flat().map(t => renderEnergyIcon(t, 14)).join("");
+      curRc.dmg += totalBonus;
+      curRc.notes.push(`對手擲出 ${oppPoolIcons}（最多同屬 ${maxCount} 顆），追加 +${totalBonus} 傷害`);
+      playSfx(maxCount > 0 ? "pose" : "click");
+
+      battle.oppRollLastVisual = {
+        kind: "energy",
+        defenderNum: curRc.defenderNum,
+        faceIndices: [...curOpp.lastFaceIndices],
+        maxCount,
+        totalBonus
+      };
+      battle.oppRollCtx = null;
+      completeAttackResolution(curRc);
+    }
+  }, 760);
+}
+
+function completeAttackResolution(rc) {
+  const attacker = battle.fighters[rc.attackerNum];
+  const defender = battle.fighters[rc.defenderNum];
+  const pCls = attacker.playerNum === 1 ? "p1" : "p2";
+  const {
+    move, charPose, notes, grantExtraTurn, evolveTargetId, healedTotal,
+    selfDmgToApply, nextTurnReduce, nextTurnNullifyAtMost, nextTurnImmune,
+    nextTurnImmuneIfOppPoses, nextTurnRerollChar, nextTurnRerollOppEnergy,
+    needSealSelection, needChooseOppMove, needSwapSelfDie, canChainRepeat
+  } = rc;
+  let dmg = rc.dmg;
 
   if (selfDmgToApply > 0) {
     attacker.hp = Math.max(0, attacker.hp - selfDmgToApply);
@@ -6984,6 +7214,8 @@ function applyRemoteBattleAction(act) {
     selectBattleMove(act.playerNum, act.moveId, true);
   } else if (act.kind === "ROLL_DICE") {
     handleRollClick(act);
+  } else if (act.kind === "OPP_EFFECT_ROLL") {
+    handleOppEffectRollClick(act);
   } else if (act.kind === "OPP_REROLL_DICE") {
     const pNum = battle.activePlayer;
     const attacker = battle.fighters[pNum];
@@ -7360,6 +7592,8 @@ function renderArena(isHopping = false, onlyCharHop = false, rerollEnergyIndices
     rolling: "🎲 3D 骰子滾動中...",
     evo_reveal: "✨ 進化骰判定結果！",
     reroll_char_avail: "🍀 可選擇重擲角色骰",
+    opp_roll_wait: "🎲 等待對手擲出追加效果骰",
+    opp_roll_rolling: "🎲 對手 3D 骰子滾動中...",
     chain_repeat: "⚡ 觸發連續追擊！",
     modal_wait: "⏳ 等待效果選擇",
     confirm_next: "③ 請確認結果，按「下一步」繼續",
@@ -7379,37 +7613,94 @@ function renderArena(isHopping = false, onlyCharHop = false, rerollEnergyIndices
   document.getElementById("fp-opp-sprite").innerHTML = renderPokemonAvatar(oppF.poke.id, 136, "stand", false);
   document.getElementById("fp-self-sprite").innerHTML = renderPokemonAvatar(selfF.poke.id, 176, "stand", true);
 
-  // Dice Tray Hint & 3D Cubes (Shows Active Fighter's Dice; freezes exact count during confirm_next)
-  const isPostRollView = (battle.step === "rolling" || battle.step === "evo_reveal" || battle.step === "reroll_char_avail" || battle.step === "confirm_next" || battle.step === "modal_wait");
-  const diceCount = (isPostRollView && battle.lastRolledDiceCount)
-    ? battle.lastRolledDiceCount
-    : getDiceCountForCurrentTurn();
-  const selMoveObj = battle.selectedMoveId ? activeF.deck.find(m => m.id === battle.selectedMoveId) : null;
-  const showEvoDie = Boolean(
-    (selMoveObj && selMoveObj.evolveTo) ||
-    (isPostRollView && battle.lastRolledShowEvo)
-  );
-  const evoSuffix = showEvoDie ? " ＋ 1 顆進化骰" : "";
-  document.getElementById("dice-count-hint").textContent =
-    battle.step === "confirm_next"
-      ? `本回合擲出：${diceCount} 顆能量骰 ＋ 1 顆角色骰${evoSuffix}（確認結果中）`
-      : (activeF.noCharDieNextTurn
-          ? `本回合可擲：${diceCount} 顆能量骰（角色骰被封鎖）${evoSuffix}`
-          : `本回合可擲：${diceCount} 顆能量骰 ＋ 1 顆角色骰${evoSuffix}`);
+  // Dice Tray Hint & 3D Cubes (Switches to Defender's dice during Opponent Effect Roll & its confirm view)
+  const oppRollActive = (battle.step === "opp_roll_wait" || battle.step === "opp_roll_rolling") && !!battle.oppRollCtx;
+  const oppRollConfirm = (battle.step === "confirm_next" || battle.step === "gameover") && !!battle.oppRollLastVisual;
 
-  const poseHit = !isHopping && battle.rolledPose && battle.matchedPoses.includes(battle.rolledPose);
-  const evoHit = !isHopping && (battle.step === "evo_reveal" || battle.step === "confirm_next") && battle.rolledEvoSuccess;
+  let displayFighter = activeF;
+  let displayPlayerNum = battle.activePlayer;
+  let diceCount = 0;
+  let showCharDie = true;
+  let showEvoDie = false;
+  let displayEnergyIndices = battle.energyFaceIndices;
+  let displayCharPoseIndex = battle.charPoseIndex;
+  let displayCharLocked = activeF.noCharDieNextTurn;
+  let poseHit = false;
+  let evoHit = false;
+
+  if (oppRollActive) {
+    const opp = battle.oppRollCtx;
+    displayFighter = battle.fighters[opp.resolveCtx.defenderNum];
+    displayPlayerNum = opp.resolveCtx.defenderNum;
+    showEvoDie = false;
+    displayCharLocked = false;
+    if (opp.kind === "char") {
+      diceCount = 0;
+      showCharDie = true;
+      displayCharPoseIndex = opp.lastCharPoseIndex || 0;
+      poseHit = !isHopping && opp.completedRolls > 0 && opp.lastHit;
+      document.getElementById("dice-count-hint").textContent =
+        `🎯 對手【${displayFighter.label}・${displayFighter.poke.name}】擲角色骰（第 ${Math.min(opp.completedRolls + (battle.step === "opp_roll_wait" ? 1 : 0), opp.totalRolls)}/${opp.totalRolls} 次｜已命中 ${opp.hits} 次）`;
+    } else {
+      diceCount = opp.diceCount || 3;
+      showCharDie = false;
+      displayEnergyIndices = opp.lastFaceIndices || [0, 0, 0];
+      document.getElementById("dice-count-hint").textContent =
+        `🎯 對手【${displayFighter.label}・${displayFighter.poke.name}】擲 3 顆能量骰（精神強念追加判定）`;
+    }
+  } else if (oppRollConfirm) {
+    const vis = battle.oppRollLastVisual;
+    displayFighter = battle.fighters[vis.defenderNum];
+    displayPlayerNum = vis.defenderNum;
+    showEvoDie = false;
+    displayCharLocked = false;
+    if (vis.kind === "char") {
+      diceCount = 0;
+      showCharDie = true;
+      displayCharPoseIndex = vis.charPoseIndex || 0;
+      poseHit = !!vis.hit;
+      document.getElementById("dice-count-hint").textContent =
+        `對手【${displayFighter.poke.name}】擲骰結算：命中 ${vis.hits} 次（+${vis.totalBonus} 傷害，確認結果中）`;
+    } else {
+      diceCount = 3;
+      showCharDie = false;
+      displayEnergyIndices = vis.faceIndices || [0, 0, 0];
+      document.getElementById("dice-count-hint").textContent =
+        `對手【${displayFighter.poke.name}】擲出 3 顆能量骰：最多同屬 ${vis.maxCount} 顆（+${vis.totalBonus} 傷害，確認結果中）`;
+    }
+  } else {
+    const isPostRollView = (battle.step === "rolling" || battle.step === "evo_reveal" || battle.step === "reroll_char_avail" || battle.step === "confirm_next" || battle.step === "modal_wait");
+    diceCount = (isPostRollView && battle.lastRolledDiceCount)
+      ? battle.lastRolledDiceCount
+      : getDiceCountForCurrentTurn();
+    const selMoveObj = battle.selectedMoveId ? activeF.deck.find(m => m.id === battle.selectedMoveId) : null;
+    showEvoDie = Boolean(
+      (selMoveObj && selMoveObj.evolveTo) ||
+      (isPostRollView && battle.lastRolledShowEvo)
+    );
+    const evoSuffix = showEvoDie ? " ＋ 1 顆進化骰" : "";
+    document.getElementById("dice-count-hint").textContent =
+      battle.step === "confirm_next"
+        ? `本回合擲出：${diceCount} 顆能量骰 ＋ 1 顆角色骰${evoSuffix}（確認結果中）`
+        : (activeF.noCharDieNextTurn
+            ? `本回合可擲：${diceCount} 顆能量骰（角色骰被封鎖）${evoSuffix}`
+            : `本回合可擲：${diceCount} 顆能量骰 ＋ 1 顆角色骰${evoSuffix}`);
+
+    poseHit = !isHopping && battle.rolledPose && battle.matchedPoses.includes(battle.rolledPose);
+    evoHit = !isHopping && (battle.step === "evo_reveal" || battle.step === "confirm_next") && battle.rolledEvoSuccess;
+  }
 
   // Update Live 3D WebGL Stadium & Physics Dice Engine (falls back to CSS 3D if WebGL/Three.js unavailable)
   let usingWebGL3D = false;
   if (window.Arena3DEngine) {
     usingWebGL3D = Arena3DEngine.sync({
-      activeF,
-      activePlayer: battle.activePlayer,
+      activeF: displayFighter,
+      activePlayer: displayPlayerNum,
       diceCount,
-      energyFaceIndices: battle.energyFaceIndices,
-      charPoseIndex: battle.charPoseIndex,
-      charLocked: activeF.noCharDieNextTurn,
+      showCharDie,
+      energyFaceIndices: displayEnergyIndices,
+      charPoseIndex: displayCharPoseIndex,
+      charLocked: displayCharLocked,
       poseHit,
       showEvoDie,
       evoFaceIndex: battle.evoFaceIndex,
@@ -7428,16 +7719,42 @@ function renderArena(isHopping = false, onlyCharHop = false, rerollEnergyIndices
     const sumEl = document.getElementById("rolled-summary-strip");
     if (sumEl) {
       if (isHopping) {
-        sumEl.innerHTML = `🎲 3D 骰子翻滾彈跳中...`;
+        sumEl.innerHTML = oppRollActive
+          ? `🎲 對手【${displayFighter.poke.name}】3D 骰子翻滾彈跳中...`
+          : `🎲 3D 骰子翻滾彈跳中...`;
+      } else if (oppRollActive) {
+        const opp = battle.oppRollCtx;
+        if (opp.kind === "char") {
+          const hist = opp.results.length > 0
+            ? opp.results.map(p => `${renderPoseIcon(p, 16, opp.targetPoses.includes(p))}${POSE_LABELS[p]}`).join(" ")
+            : "尚未擲出";
+          sumEl.innerHTML = `<span style="color:#fde047;">對手【${displayFighter.poke.name}】角色骰 (${opp.completedRolls}/${opp.totalRolls})：</span>${hist}<span>｜累計 +${opp.hits * opp.bonusPerHit}</span>`;
+        } else {
+          sumEl.innerHTML = `<span style="color:#fde047;">待擲：</span>對手【${displayFighter.poke.name}】3 顆能量骰`;
+        }
+      } else if (oppRollConfirm) {
+        const vis = battle.oppRollLastVisual;
+        if (vis.kind === "char") {
+          const hist = vis.results.map(p => `${renderPoseIcon(p, 16, true)}${POSE_LABELS[p]}`).join(" ");
+          sumEl.innerHTML = `<span style="color:#fde047;">對手【${displayFighter.poke.name}】擲出：</span>${hist}<span>｜追加 +${vis.totalBonus} 傷</span>`;
+        } else {
+          const energyTiles = [];
+          for (let i = 0; i < 3; i++) {
+            const dieFaces = displayFighter.dice[i % displayFighter.dice.length];
+            const face = dieFaces[(vis.faceIndices[i] || 0) % 6];
+            energyTiles.push(renderDieFaceTile(face, 18));
+          }
+          sumEl.innerHTML = `<span style="color:#fde047;">對手【${displayFighter.poke.name}】能量骰：</span>${energyTiles.join("")}<span>｜最多同屬 ${vis.maxCount} (+${vis.totalBonus} 傷)</span>`;
+        }
       } else {
         const energyTiles = [];
         for (let i = 0; i < diceCount; i++) {
-          const dieFaces = activeF.dice[i % activeF.dice.length];
-          const face = dieFaces[(battle.energyFaceIndices[i] || 0) % 6];
+          const dieFaces = displayFighter.dice[i % displayFighter.dice.length];
+          const face = dieFaces[(displayEnergyIndices[i] || 0) % 6];
           energyTiles.push(renderDieFaceTile(face, 18));
         }
-        const curPose = ALL_POSES[battle.charPoseIndex % 6];
-        const poseChip = activeF.noCharDieNextTurn
+        const curPose = ALL_POSES[displayCharPoseIndex % 6];
+        const poseChip = displayCharLocked
           ? `<span style="color:#f87171;">🚫 角色骰封鎖</span>`
           : `${renderPoseIcon(curPose, 18, poseHit)} <span style="color:${poseHit ? "#fde047" : "#e2e8f0"};">${POSE_LABELS[curPose]}</span>`;
         const evoChip = showEvoDie
@@ -7452,24 +7769,24 @@ function renderArena(isHopping = false, onlyCharHop = false, rerollEnergyIndices
     const energyTray = document.getElementById("energy-dice-tray");
     let cubesHtml = "";
     for (let i = 0; i < diceCount; i++) {
-      const dieFaces = activeF.dice[i % activeF.dice.length];
-      const fIdx = battle.energyFaceIndices[i] || 0;
+      const dieFaces = displayFighter.dice[i % displayFighter.dice.length];
+      const fIdx = displayEnergyIndices[i] || 0;
       const spin = battle.energySpinOffsets[i] || 0;
       const hopThis = isHopping && !onlyCharHop && (!rerollEnergyIndices || rerollEnergyIndices.includes(i));
-      cubesHtml += build3DEnergyCubeHtml(dieFaces, activeF.poke.type, i, fIdx, spin, hopThis);
+      cubesHtml += build3DEnergyCubeHtml(dieFaces, displayFighter.poke.type, i, fIdx, spin, hopThis);
     }
     energyTray.innerHTML = cubesHtml;
 
     const charTray = document.getElementById("char-die-tray");
-    charTray.innerHTML = build3DCharCubeHtml(
-      activeF.poke.id,
-      activeF.poke.type,
-      battle.charPoseIndex,
+    charTray.innerHTML = showCharDie ? build3DCharCubeHtml(
+      displayFighter.poke.id,
+      displayFighter.poke.type,
+      displayCharPoseIndex,
       battle.charSpinOffset,
-      isHopping && !activeF.noCharDieNextTurn && !rerollEnergyIndices,
+      isHopping && !displayCharLocked && !rerollEnergyIndices,
       poseHit,
-      activeF.noCharDieNextTurn
-    );
+      displayCharLocked
+    ) : "";
 
     const evoGroup = document.getElementById("evo-die-group");
     const evoTray = document.getElementById("evo-die-tray");
@@ -7489,7 +7806,31 @@ function renderArena(isHopping = false, onlyCharHop = false, rerollEnergyIndices
   // Action Bar
   const actionBar = document.getElementById("arena-action-bar");
   const canAct = isMyControlTurn();
-  if (battle.step === "confirm_next") {
+  if (battle.step === "opp_roll_wait" && battle.oppRollCtx) {
+    const opp = battle.oppRollCtx;
+    const defF = battle.fighters[opp.resolveCtx.defenderNum];
+    const canDefRoll = canLocalClickOppRoll();
+    let btnLabel = "";
+    if (opp.kind === "char") {
+      const nthText = opp.totalRolls > 1 ? `（第 ${opp.completedRolls + 1}/${opp.totalRolls} 次）` : "";
+      btnLabel = canDefRoll
+        ? `🎲 由對手【${defF.label}・${defF.poke.name}】擲角色骰${nthText}！`
+        : `⏳ 等待對手【${defF.label}・${defF.poke.name}】擲角色骰${nthText}...`;
+    } else {
+      btnLabel = canDefRoll
+        ? `🎲 由對手【${defF.label}・${defF.poke.name}】擲 3 顆能量骰！`
+        : `⏳ 等待對手【${defF.label}・${defF.poke.name}】擲 3 顆能量骰...`;
+    }
+    actionBar.innerHTML = `
+      <button class="btn-chain" style="width:100%;max-width:400px;" ${canDefRoll ? "" : "disabled"} onclick="handleOppEffectRollClick()">
+        ${btnLabel}
+      </button>
+    `;
+  } else if (battle.step === "opp_roll_rolling") {
+    actionBar.innerHTML = `
+      <button class="btn-roll" disabled>🎲 對手骰子滾動判定中...</button>
+    `;
+  } else if (battle.step === "confirm_next") {
     const canNext = canLocalClickConfirmNext();
     const nextLabel = battle.pendingExtraTurn ? "繼續我方額外回合" : "換對手回合";
     const btnText = canNext
@@ -8951,28 +9292,37 @@ window.Arena3DEngine = (() => {
     };
   }
 
-  function computeLayoutPositions(diceCount, showEvoDie, jitter = 0) {
+  function computeLayoutPositions(diceCount, showEvoDie, jitter = 0, showCharDie = true) {
     // Rectangular green battle field playable bounds: X in [-4.35, 4.35], Z in [-2.35, 2.35]
     const energyPositions = [];
-    const spread = Math.min(1.88, 7.6 / Math.max(1, diceCount));
-    const startX = -((diceCount - 1) * spread) / 2 - (showEvoDie ? 0.85 : 0.55);
-    for (let i = 0; i < diceCount; i++) {
-      const rowOffset = (diceCount >= 5 && i % 2 === 1) ? -1.05 : 0.32;
-      energyPositions.push({
-        x: Math.max(-4.1, Math.min(2.6, startX + i * spread + (Math.random() - 0.5) * jitter)),
-        z: rowOffset + (Math.random() - 0.5) * jitter
-      });
+    if (diceCount > 0) {
+      const spread = Math.min(1.88, 7.6 / Math.max(1, diceCount));
+      const xShift = showCharDie ? (showEvoDie ? 0.85 : 0.55) : 0;
+      const startX = -((diceCount - 1) * spread) / 2 - xShift;
+      for (let i = 0; i < diceCount; i++) {
+        const rowOffset = (diceCount >= 5 && i % 2 === 1) ? -1.05 : (showCharDie ? 0.32 : 0.05);
+        energyPositions.push({
+          x: Math.max(-4.1, Math.min(showCharDie ? 2.6 : 4.0, startX + i * spread + (Math.random() - 0.5) * jitter)),
+          z: rowOffset + (Math.random() - 0.5) * jitter
+        });
+      }
     }
-    const charPos = {
-      x: (showEvoDie ? 2.15 : 2.85) + (Math.random() - 0.5) * jitter * 0.7,
-      z: 0.72 + (Math.random() - 0.5) * jitter * 0.7
-    };
+    const charPos = diceCount === 0
+      ? {
+          x: (Math.random() - 0.5) * jitter * 0.85,
+          z: (Math.random() - 0.5) * jitter * 0.85
+        }
+      : {
+          x: (showEvoDie ? 2.15 : 2.85) + (Math.random() - 0.5) * jitter * 0.7,
+          z: 0.72 + (Math.random() - 0.5) * jitter * 0.7
+        };
     const evoPos = {
       x: 3.75 + (Math.random() - 0.5) * jitter * 0.6,
       z: -0.78 + (Math.random() - 0.5) * jitter * 0.6
     };
 
-    const all = [...energyPositions, charPos];
+    const all = [...energyPositions];
+    if (showCharDie) all.push(charPos);
     if (showEvoDie) all.push(evoPos);
     for (let iter = 0; iter < 12; iter++) {
       for (let a = 0; a < all.length; a++) {
@@ -9049,6 +9399,7 @@ window.Arena3DEngine = (() => {
       showEvoDie, evoFaceIndex, evoHit,
       isRolling, onlyCharRoll, rerollEnergyIndices
     } = opts;
+    const showCharDie = opts.showCharDie !== false;
 
     // Highlight active trainer box strip (1P left red / 2P right blue)
     if (turnIndicatorMats.length === 2) {
@@ -9065,6 +9416,7 @@ window.Arena3DEngine = (() => {
       t: activeF.poke.type,
       d: activeF.dice,
       n: diceCount,
+      c: showCharDie,
       l: !!charLocked,
       e: !!showEvoDie,
       s: useOnlinePixelSprites
@@ -9073,7 +9425,7 @@ window.Arena3DEngine = (() => {
     if (configSig !== lastConfigSig) {
       lastConfigSig = configSig;
       clearDiceMeshes();
-      const layout = computeLayoutPositions(diceCount, showEvoDie, 0);
+      const layout = computeLayoutPositions(diceCount, showEvoDie, 0, showCharDie);
       const pal = SHELL_PALETTE[activeF.poke.type] || SHELL_PALETTE.electric;
 
       for (let i = 0; i < diceCount; i++) {
@@ -9091,18 +9443,20 @@ window.Arena3DEngine = (() => {
         }));
       }
 
-      const charTextures = createCharDieTextures(activeF.poke.id, activeF.poke.type, !!charLocked);
-      diceEntries.push(createDieEntry({
-        kind: "char",
-        idx: 0,
-        size: 1.44,
-        textures: charTextures,
-        shellColorHex: charLocked ? 0x475569 : pal.hex,
-        bodyOpacity: 1.0,
-        solidBody: true,
-        pos: layout.charPos,
-        faceIdx: charPoseIndex % 6
-      }));
+      if (showCharDie) {
+        const charTextures = createCharDieTextures(activeF.poke.id, activeF.poke.type, !!charLocked);
+        diceEntries.push(createDieEntry({
+          kind: "char",
+          idx: 0,
+          size: 1.44,
+          textures: charTextures,
+          shellColorHex: charLocked ? 0x475569 : pal.hex,
+          bodyOpacity: 1.0,
+          solidBody: true,
+          pos: layout.charPos,
+          faceIdx: charPoseIndex % 6
+        }));
+      }
 
       if (showEvoDie) {
         const evoTextures = EVO_DIE_FACES.map(isEvo => createEvoFaceTexture(isEvo));
@@ -9120,7 +9474,7 @@ window.Arena3DEngine = (() => {
     }
 
     if (isRolling) {
-      const layout = computeLayoutPositions(diceCount, showEvoDie, 0.72);
+      const layout = computeLayoutPositions(diceCount, showEvoDie, 0.72, showCharDie);
       diceEntries.forEach(entry => {
         if (entry.kind === "energy") {
           const shouldRoll = !onlyCharRoll && (!rerollEnergyIndices || rerollEnergyIndices.includes(entry.idx));
@@ -9159,11 +9513,16 @@ window.Arena3DEngine = (() => {
     }
 
     const charEntry = diceEntries.find(d => d.kind === "char");
-    if (charHaloMesh && charBeamMesh && charEntry) {
-      charHaloMesh.visible = !!poseHit;
-      charBeamMesh.visible = !!poseHit;
-      charHaloMesh.position.set(charEntry.targetPos.x, 0.03, charEntry.targetPos.z);
-      charBeamMesh.position.set(charEntry.targetPos.x, 1.15, charEntry.targetPos.z);
+    if (charHaloMesh && charBeamMesh) {
+      if (charEntry) {
+        charHaloMesh.visible = !!poseHit;
+        charBeamMesh.visible = !!poseHit;
+        charHaloMesh.position.set(charEntry.targetPos.x, 0.03, charEntry.targetPos.z);
+        charBeamMesh.position.set(charEntry.targetPos.x, 1.15, charEntry.targetPos.z);
+      } else {
+        charHaloMesh.visible = false;
+        charBeamMesh.visible = false;
+      }
     }
 
     const evoEntry = diceEntries.find(d => d.kind === "evo");
