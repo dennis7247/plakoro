@@ -1041,16 +1041,20 @@
     border: 4px solid #64748b;
     outline: 2px solid #11161f;
     border-radius: 0;
-    padding: 5px 8px;
+    padding: 5px 7px;
     cursor: pointer;
     position: relative;
     transition: transform 0.08s steps(2, end), background 0.08s;
     display: flex;
     flex-direction: column;
-    justify-content: space-between;
+    justify-content: flex-start;
+    gap: 4px;
     min-height: 0;
     overflow: hidden;
     box-shadow: inset 0 -3px 0 rgba(15, 23, 42, 0.10), inset 0 2px 0 #ffffff;
+  }
+  .b-move-card > div:first-child {
+    flex-shrink: 0;
   }
   .b-move-card:hover:not(.disabled) {
     transform: translateY(-2px);
@@ -1084,12 +1088,12 @@
   }
   .bmc-name {
     font-weight: 700;
-    font-size: 0.88rem;
+    font-size: 0.83rem;
     color: #111827;
     text-shadow: 1px 1px 0 #e2e8f0;
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
     flex: 1 1 auto;
     min-width: 0;
     overflow: hidden;
@@ -1100,6 +1104,11 @@
     overflow: hidden;
     white-space: nowrap;
     display: block;
+    padding: 0 2px;
+  }
+  .bmc-name-track.is-marquee {
+    -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 8px, #000 calc(100% - 8px), transparent 100%);
+    mask-image: linear-gradient(90deg, transparent 0, #000 8px, #000 calc(100% - 8px), transparent 100%);
   }
   .bmc-name-text {
     display: inline-block;
@@ -1107,41 +1116,52 @@
     will-change: transform;
   }
   .bmc-name-track.is-marquee .bmc-name-text {
-    animation: bmcNameMarquee var(--marquee-dur, 6s) ease-in-out infinite;
+    padding-left: 4px;
+    padding-right: 6px;
+    animation: bmcNameMarquee var(--marquee-dur, 6.5s) ease-in-out infinite;
   }
   @keyframes bmcNameMarquee {
-    0%, 20% { transform: translateX(0); }
-    52%, 72% { transform: translateX(var(--marquee-dist, -36px)); }
+    0%, 24% { transform: translateX(0); }
+    54%, 76% { transform: translateX(var(--marquee-dist, -36px)); }
     100% { transform: translateX(0); }
   }
   .bmc-dmg {
     font-family: "Press Start 2P", "DotGothic16", monospace;
-    font-size: 0.72rem;
+    font-size: 0.68rem;
     color: #b91c1c;
     background: #f8fafc;
     border: 2px solid #cbd5e1;
-    padding: 2px 5px;
+    padding: 2px 4px;
     border-radius: 0;
     flex-shrink: 0;
   }
   .bmc-reqs {
     display: flex;
     gap: 2px;
-    margin: 2px 0;
+    margin: 2px 0 0;
     flex-wrap: wrap;
   }
   .bmc-effect {
-    font-size: 0.70rem;
+    flex: 1 1 auto;
+    min-height: 0;
+    font-size: 0.72rem;
     color: #1e293b;
     background: #f1f5f9;
     border: 1.5px solid #cbd5e1;
     border-radius: 0;
-    padding: 2px 5px;
-    line-height: 1.24;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
+    padding: 3px 5px;
+    line-height: 1.32;
+    display: block;
+    overflow-y: auto;
+    overflow-x: hidden;
+    word-break: break-word;
+    scrollbar-width: thin;
+    scrollbar-color: #94a3b8 transparent;
+  }
+  .bmc-effect::-webkit-scrollbar { width: 4px; }
+  .bmc-effect::-webkit-scrollbar-thumb { background: #94a3b8; }
+  .bmc-effect svg {
+    vertical-align: -2px !important;
   }
   .bmc-lock-overlay {
     position: absolute;
@@ -7639,11 +7659,12 @@ function applyMoveNameMarquee() {
     track.style.removeProperty("--marquee-dur");
     const overflow = txt.scrollWidth - track.clientWidth;
     if (overflow > 2) {
-      const dist = overflow + 8;
-      const dur = Math.max(4.8, (dist / 22) + 3.0);
+      track.classList.add("is-marquee");
+      const realOverflow = Math.max(overflow, txt.scrollWidth - track.clientWidth);
+      const dist = realOverflow + 4;
+      const dur = Math.max(5.2, (dist / 20) + 3.4);
       track.style.setProperty("--marquee-dist", `-${dist}px`);
       track.style.setProperty("--marquee-dur", `${dur.toFixed(2)}s`);
-      track.classList.add("is-marquee");
     }
   });
 }
